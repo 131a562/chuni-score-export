@@ -697,8 +697,9 @@
       const snap = {
         t,
         r: parseFloat(player.rating) || Math.floor((sum(best) + sum(news)) / 50 * 100 + 1e-6) / 100,
-        b30: best.length ? Math.round(sum(best) / best.length * 10000) / 10000 : 0,
-        n20: news.length ? Math.round(sum(news) / news.length * 10000) / 10000 : 0,
+        // 平均按枠的曲数（30 / 20）算，枠还没满时空位按 0（同 version.js 的 withAverages）
+        b30: Math.round(sum(best) / 30 * 10000) / 10000,
+        n20: Math.round(sum(news) / 20 * 10000) / 10000,
         best: best.map(row),
         news: news.map(row),
       };
@@ -1599,6 +1600,33 @@
     return t;
   };
 
+  // B50 变化的行（rows：{side, kind: 'in'|'out'|'up', fr: 所在的枠, v: 单曲 Rating}）分成三块，每块是 [左, 右] 的行：
+  //   替换（每个枠一块）：同一个枠里进入和被挤出的歌按单曲 Rating 从高到低配对，画在同一行（行高取两边高的那个，两栏对齐）
+  //   填入空位：进入的比挤出的多（枠还没满，例如大版本更新后的 NEW 枠）时多出来的，两栏平铺
+  //   提升：两栏平铺，more = 没列出的首数
+  // （舞萌、音击书签里是同样的写法）
+  const changeBlocks = (rows, more) => {
+    const byV = (p, q) => q.v - p.v;
+    const ins = rows.filter((r) => r.kind === 'in').sort(byV), outs = rows.filter((r) => r.kind === 'out').sort(byV);
+    // 枠的名字（快照对比时 fr 是 best / news，按时间段统计时已经是枠名）
+    const NAMES = { best: 'BEST 30', news: 'NEW 20' };
+    const swaps = [], fill = [];
+    [...new Set([...ins, ...outs].map((r) => r.fr))].forEach((fr) => {
+      const a = ins.filter((r) => r.fr === fr), b = outs.filter((r) => r.fr === fr);
+      if (b.length) swaps.push({ head: ['进入 ' + (NAMES[fr] || fr), '被挤出'], rows: b.map((r, i) => [a[i] || null, r]) });
+      fill.push(...a.slice(b.length));
+    });
+    fill.sort(byV);
+    const rank = (b) => (/NEW/.test(b.head[0]) ? 1 : /P-SCORE/.test(b.head[0]) ? 2 : 0); // BEST → NEW → P-SCORE
+    swaps.sort((x, y) => rank(x) - rank(y));
+    const flow = (list) => list.filter((_, i) => i % 2 === 0).map((r, i) => [r, list[i * 2 + 1] || null]);
+    return [
+      ...swaps,
+      { head: ['填入空位（枠还没满，没有挤出别的歌）'], rows: flow(fill) },
+      { head: ['提升'], rows: flow(rows.filter((r) => r.kind === 'up')), more },
+    ].filter((b) => b.rows.length || b.more);
+  };
+
   // range：{from, to, label}（'YYYY/MM/DD HH:MM'），null = 全部。
   //   走势线画这段时间（再接上开始前最后一个快照），B50 变化比较「开始时 → 结束时」，推分只列这段时间里的
   //   onlyRated：推分列表只列让账号 Rating 变了的（没进 B50、进了但没进位、只有标记提升的都不列）
@@ -1654,13 +1682,13 @@
       // 这段时间里的推分带来的 B50 变化（按推分的时间，比快照更准）：新进 / 提升 / 被挤出
       // k → {start, end, before, after（单曲 Rating）, s0 / s1（最初 / 最后的分数）, l0 / l1（最初 / 最后的标记）, n（推分次数）}
       const mem = new Map();
-      const entry = (k, start) => { if (!mem.has(k)) mem.set(k, { start, end: start, before: null, after: null, s0: null, s1: null, l0: null, l1: null, n: 0 }); return mem.get(k); };
+      const entry = (k, start, fr) => { if (!mem.has(k)) mem.set(k, { start, end: start, fr, before: null, after: null, s0: null, s1: null, l0: null, l1: null, n: 0 }); return mem.get(k); };
       // 这段时间里有大版本更新时只看更新之后的推分（起点是转换后的 B50；更新前的推分是按旧版本的 B50 算的，放在一起比不了）
       updates.filter((u) => inRange(u.t) && (!b50Cut || u.t > b50Cut.t)).forEach((u) => {
         const im = impact.get(u);
         if (!im || !im.frame) return;
         if (im.inFrame) {
-          const en = entry(u.k, !im.entered);
+          const en = entry(u.k, !im.entered, im.frame);
           en.end = true;
           if (en.before == null && !im.entered && u.before) en.before = centsOf(u.before.s, constOf(u.k, u.n, u.d, db).c);
           en.after = centsOf(u.after.s, constOf(u.k, u.n, u.d, db).c);
@@ -1671,7 +1699,7 @@
           if (u.after.has.l) en.l1 = u.after.l;
         }
         if (im.out) {
-          const en = entry(im.out, true);
+          const en = entry(im.out, true, im.frame);
           en.end = false;
           if (en.after == null) en.after = im.outCents;
         }
@@ -1679,14 +1707,14 @@
       const ups = [];
       mem.forEach((en, k) => {
         const e = [k, nameOf.get(k) || k];
-        if (!en.start && en.end) rows.push({ side: 'L', e, color: GOOD, right: '新进 ' + (en.after / 100).toFixed(2), sub: firstLast(en) });
-        else if (en.start && !en.end) rows.push({ side: 'R', e, color: '#ff8a8a', right: '移出 ' + (en.after / 100).toFixed(2) });
+        if (!en.start && en.end) rows.push({ side: 'L', kind: 'in', fr: en.fr, v: en.after, e, color: GOOD, right: '新进 ' + (en.after / 100).toFixed(2), sub: firstLast(en) });
+        else if (en.start && !en.end) rows.push({ side: 'R', kind: 'out', fr: en.fr, v: en.after, e, color: '#ff8a8a', right: '移出 ' + (en.after / 100).toFixed(2) });
         else if (en.start && en.end) ups.push({ e, dr: en.after - (en.before == null ? en.after : en.before), en });
       });
       ups.sort((p, q) => q.dr - p.dr);
       upMore = Math.max(0, ups.length - 10);
       ups.slice(0, 10).forEach(({ e, dr, en }) => rows.push({
-        side: 'L', e, color: dr > 0 ? '#ffd65a' : '#ffffff77',
+        side: 'L', kind: 'up', e, color: dr > 0 ? '#ffd65a' : '#ffffff77',
         right: dr > 0 ? (en.before / 100).toFixed(2) + ' → ' + (en.after / 100).toFixed(2) + '（+' + (dr / 100).toFixed(2) + '）'
           : (en.after / 100).toFixed(2) + '（rating 不变）',
         sub: firstLast(en),
@@ -1694,10 +1722,11 @@
     } else if (hasPrev) {
       const toMap = (s) => new Map([...s.best, ...s.news].map((e) => [e[0], e]));
       const a = toMap(base), b = toMap(last);
+      const frOf = (s, k) => (s.best.some((e) => e[0] === k) ? 'best' : 'news');
       const ups = [];
       b.forEach((e, k) => {
         const o = a.get(k);
-        if (!o) { rows.push({ side: 'L', e, color: GOOD, right: '新进 ' + (rowCents(e) / 100).toFixed(2) }); return; }
+        if (!o) { rows.push({ side: 'L', kind: 'in', fr: frOf(last, k), v: rowCents(e), e, color: GOOD, right: '新进 ' + (rowCents(e) / 100).toFixed(2) }); return; }
         const why = [];
         if (e[2] > o[2]) why.push(o[2].toLocaleString('en-US') + ' → ' + e[2].toLocaleString('en-US') + '（+' + (e[2] - o[2]).toLocaleString('en-US') + '）');
         if (e[4] != null && o[4] != null && LAMP_RANK[e[4]] > LAMP_RANK[o[4]]) why.push((o[4] || 'CLEAR') + '→' + e[4]);
@@ -1708,12 +1737,12 @@
       upMore = Math.max(0, ups.length - 10);
       // 分数 / 标记提升了但单曲 Rating 没变的，用灰色写「rating 不变」
       ups.slice(0, 10).forEach(({ e, dr, why }) => rows.push({
-        side: 'L', e, color: dr > 0 ? '#ffd65a' : '#ffffff77',
+        side: 'L', kind: 'up', e, color: dr > 0 ? '#ffd65a' : '#ffffff77',
         right: dr > 0 ? ((rowCents(e) - dr) / 100).toFixed(2) + ' → ' + (rowCents(e) / 100).toFixed(2) + '（+' + (dr / 100).toFixed(2) + '）'
           : (rowCents(e) / 100).toFixed(2) + '（rating 不变）',
         sub: why.join(' · '),
       }));
-      a.forEach((e, k) => { if (!b.has(k)) rows.push({ side: 'R', e, color: '#ff8a8a', right: '移出 ' + (rowCents(e) / 100).toFixed(2) }); });
+      a.forEach((e, k) => { if (!b.has(k)) rows.push({ side: 'R', kind: 'out', fr: frOf(base, k), v: rowCents(e), e, color: '#ff8a8a', right: '移出 ' + (rowCents(e) / 100).toFixed(2) }); });
     }
     const inRAll = updates.filter((u) => inRange(u.t));
     // 只看这次推分本身带来的变化（「另有 … 来自没记录到的变化」不是这次推分带来的，不算）
@@ -1737,9 +1766,12 @@
     }
     // 分隔行上写更新前后各段的 Rating 变化：时间段 = 开始时 → 结束时按版本分段；全部 = 只有更新之后的几段算得出（最早那段没有起点）
     const listParts = ratingParts(range ? startR : null, range ? endR : last ? toCents(last.r) : null, rangeCuts, allCuts);
-    const ROW = 34, SUBROW = 20, PB_ROW = 58, CUT_ROW = 46;
-    const colRows = (side) => rows.filter((r) => r.side === side).reduce((a, r) => a + ROW + (r.sub ? SUBROW : 0), 0);
-    const changeH = Math.max(colRows('L') + (upMore ? ROW : 0), colRows('R'), ROW);
+    const ROW = 34, SUBROW = 20, PB_ROW = 58, CUT_ROW = 46, BLOCK_HEAD = 30, BLOCK_GAP = 10;
+    // B50 变化分三块（changeBlocks）：替换（同一枠里进入和挤出的歌并排在同一行）、填入空位、提升（两栏平铺）
+    const blocks = changeBlocks(rows, upMore);
+    const rowH = (r) => (r ? ROW + (r.sub ? SUBROW : 0) : 0);
+    const blockH = (b) => BLOCK_HEAD + b.rows.reduce((a, [l, r]) => a + Math.max(rowH(l), rowH(r)), 0) + (b.more ? ROW : 0);
+    const changeH = blocks.length ? blocks.reduce((a, b) => a + blockH(b) + BLOCK_GAP, 0) - BLOCK_GAP : ROW;
     const H = 170 + 440 + 20 + 86 + changeH + 30 + 64 + Math.max(recent.length, 1) * PB_ROW + (items.length - recent.length) * CUT_ROW + (recentMore ? 34 : 0) + 60;
     const { cv, g } = newCanvas(H, HW);
 
@@ -1922,10 +1954,18 @@
       g.fillStyle = '#ffffff88'; g.fillText(range ? '这段时间里 B50 没有变化' : b50Cut ? '和大版本更新后相比没有变化' : '和上次相比没有变化', PAD, y);
     } else {
       let yy = y;
-      rows.filter((r) => r.side === 'L').forEach((r) => { yy += rowText(PAD, yy, r); });
-      if (upMore) { g.fillStyle = '#ffffff88'; g.font = '15px ' + FONT; g.fillText('另有 ' + upMore + ' 首提升', PAD, yy); }
-      yy = y;
-      rows.filter((r) => r.side === 'R').forEach((r) => { yy += rowText(PAD + colW + 24, yy, r); });
+      const rx2 = PAD + colW + 24;
+      blocks.forEach((b) => {
+        // 每块一行小标题 + 细线；替换块左右两栏分别写「进入 B50」「被挤出」
+        g.font = 'bold 13px ' + FONT; g.fillStyle = '#ffffff88';
+        g.fillText(b.head[0], PAD, yy - 6);
+        if (b.head[1]) g.fillText(b.head[1], rx2, yy - 6);
+        g.fillStyle = '#ffffff1f'; g.fillRect(PAD, yy + 2, HW - PAD * 2, 1);
+        yy += BLOCK_HEAD;
+        b.rows.forEach(([l, r]) => { if (l) rowText(PAD, yy, l); if (r) rowText(rx2, yy, r); yy += Math.max(rowH(l), rowH(r)); });
+        if (b.more) { g.fillStyle = '#ffffff88'; g.font = '15px ' + FONT; g.fillText('另有 ' + b.more + ' 首提升', PAD, yy); yy += ROW; }
+        yy += BLOCK_GAP;
+      });
     }
     y += changeH;
 
