@@ -423,10 +423,11 @@
       const bdoc = await fetchDoc(URL_PLAYER + 'ratingDetailBest/');
       const bf = bdoc.querySelector('form[action*="sendMusicDetail"]');
       if (bf) ratingSample = redact(bf.outerHTML.replace(/\s+/g, ' ')).slice(0, 3000);
-      best = parseSongList(bdoc);
+      // Mate PLUS 起每个枠的下面还列出候补曲：只取前面枠内的 30 / 20 首
+      best = parseSongList(bdoc).slice(0, 30);
       if (aborted) return;
       say('正在读取新曲枠…');
-      news = parseSongList(await fetchDoc(URL_PLAYER + newPath + '/'));
+      news = parseSongList(await fetchDoc(URL_PLAYER + newPath + '/')).slice(0, 20);
       if (!best.length) throw new Error('BEST 枠为空。需要开通 CHUNITHM-NET スタンダードコース，或页面结构已变更。');
     }
     const db = TEST ? TEST_DB : await loadConstDb();
@@ -625,7 +626,8 @@
     [...b.obs, ...a.obs].forEach((o) => { const id = obsId(o); if (!seen.has(id)) { seen.add(id); out.obs.push(o); } });
     out.obs = out.obs.filter((o) => o.t >= out.since).sort(byTime);
     const snaps = new Map();
-    [...a.snaps, ...b.snaps].forEach((s) => snaps.set(s.t, s));
+    // 大版本更新的转换快照（vu）可能和更新后第一个快照同一时刻（找不到更新时刻时用后一个快照的时间），分开去重，免得互相覆盖
+    [...a.snaps, ...b.snaps].forEach((s) => snaps.set(s.t + (s.vu ? '|vu' : ''), s));
     out.snaps = [...snaps.values()].filter((s) => s.t >= out.since).sort(byTime);
     out.scans = [...new Set([...(a.scans || []), ...(b.scans || [])])].filter((x) => x >= out.since).sort();
     return out;
@@ -700,8 +702,8 @@
         best: best.map(row),
         news: news.map(row),
       };
-      // 和上一次完全相同且在同一天就不重复记录
-      const last = hist.snaps[hist.snaps.length - 1];
+      // 和上一次完全相同且在同一天就不重复记录（只和真正读到的快照比，不和转换快照比）
+      const last = hist.snaps.filter((s) => !s.vu).pop();
       if (!(sameSnap(last, snap) && last.t.slice(0, 10) === t.slice(0, 10))) hist.snaps.push(snap);
     }
     return hist;
@@ -744,6 +746,19 @@
     syncLoading = null; // 下次再试
     throw new Error('读不到同步程序（SBGA DASHBOARD 的 sync.js）：' + (e && e.message));
   }));
+
+  // 大版本更新（version.js，三个书签和面板共用）：两次快照之间 Rating 下降、上个版本的新曲移到了 BEST 枠时，
+  // 在更新的时刻插入一个转换快照 {vu: 1, r0: 更新前的 Rating, r: 转换后的 Rating, best, news}，存进历史记录。
+  // 推分的推算以它为分界（之后的推分从转换后的 B50 开始算），历史图上的 Rating 变化也在这里分段。
+  // 同时把快照里多读的候补曲去掉（capSnap）。读不到 version.js 时照旧记录，下次运行再补
+  let versionLib = null;
+  const loadVersion = () => (versionLib ? Promise.resolve() : import(DASH_SRC + 'version.js?t=' + Date.now()).then((m) => { versionLib = m; }, () => {}));
+  const withShifts = (hist, db) => {
+    if (!versionLib) return hist;
+    const list = db && db.byId ? [...db.byId.values()] : null;
+    hist.snaps = versionLib.withVersionShifts('chunithm', hist.snaps.map((s) => versionLib.capSnap('chunithm', s)), hist.obs, list);
+    return hist;
+  };
 
   // 询问这个 CHUNITHM 玩家的记录要存到哪个名字下。返回名字；选「暂不同步」返回 null
   const askAccount = (player) => new Promise((resolve) => {
@@ -864,11 +879,12 @@
 
     fixPlayKeys(local, db);
     // 只记「上一次查询之后」的游玩（第一次 = 起点，之前的游玩都不记）。
-    // 上一次查询时间 = 历史里最后一个快照 / 成绩扫描的时间。和上次同一分钟的游玩按「时间 + 曲名 + 难度 + 分数」去重
-    const lastQuery = [...local.snaps.map((x) => x.t), ...local.obs.filter((o) => o.src === 'b').map((o) => o.t)].sort().pop() || '';
+    // 上一次查询时间 = 历史里最后一个快照 / 成绩扫描的时间（转换快照是推算的，不算）。和上次同一分钟的游玩按「时间 + 曲名 + 难度 + 分数」去重
+    const lastQuery = [...local.snaps.filter((x) => !x.vu).map((x) => x.t), ...local.obs.filter((o) => o.src === 'b').map((o) => o.t)].sort().pop() || '';
     const stored = new Set(local.obs.filter((o) => o.src === 'p').map(obsId));
     plays = lastQuery ? plays.filter((o) => o.t >= lastQuery || stored.has(obsId(o))) : [];
-    let hist = applyUpdate(local, { player, best, news, all, plays, scanDiffs });
+    await loadVersion();
+    let hist = withShifts(applyUpdate(local, { player, best, news, all, plays, scanDiffs }), db);
     const savedLocal = saveLocalHist(player.name, hist);
     syncNote = (savedLocal ? '历史记录已保存在本机' : '本机存储空间不足，历史记录未保存') + note;
     if (!SYNC_URL) return hist;
@@ -876,7 +892,7 @@
     if (!acc) { syncNote += '（未开启云端同步）'; return hist; }
     try {
       say('正在同步…');
-      hist = await syncMerge(acc, hist);
+      hist = withShifts(await syncMerge(acc, hist), db);
       saveLocalHist(player.name, hist);
       const migrated = store.get('migrated', []);
       if (pending.length) store.set('migrated', migrated.concat(pending.map((old) => old + '>' + acc)));
@@ -970,17 +986,21 @@
       p.appendChild(d);
       return d;
     };
-    const first = hist.snaps[0];
-    const last = hist.snaps[hist.snaps.length - 1];
+    // 快照个数、第一次 / 最后一次只看真正读到的快照（大版本更新的转换快照是推算的）；Rating 的变化跨过更新时按版本分段
+    const reals = hist.snaps.filter((s) => !s.vu);
+    const first = reals[0];
+    const last = reals[reals.length - 1];
+    const allCuts = hist.snaps.filter((s) => s.vu);
     const info = card();
     info.innerHTML =
       '<div style="font-size:20px;font-weight:bold;margin-bottom:6px;">历史走势</div>' +
       '<div style="font-size:14px;color:#ffffffcc;">' + esc(syncNote) + '</div>' +
       '<div style="font-size:14px;color:#ffffffcc;margin:6px 0 8px;">' +
       (hist.since ? '从 ' + esc(hist.since) + ' 开始记录　·　' : '') +
-      hist.snaps.length + ' 个 Rating 快照　·　' +
+      reals.length + ' 个 Rating 快照　·　' +
       hist.obs.filter((o) => o.src === 'p').length + ' 条游玩记录　·　' + updates.length + ' 次推分' +
-      (last ? '<br>当前 Rating ' + last.r.toFixed(2) + (first && first !== last ? '（' + signed(last.r - first.r) + '）' : '') : '') + '</div>';
+      (last ? '<br>当前 Rating ' + last.r.toFixed(2) + (first && first !== last
+        ? '（' + partsText(ratingParts(toCents(first.r), toCents(last.r), cutsBetween(hist.snaps, first.t, last.t), allCuts)) + '）' : '') : '') + '</div>';
     const mk = (label, css, fn) => {
       const b = document.createElement('button');
       b.textContent = label;
@@ -1022,7 +1042,7 @@
         listSample,
         ratingSample,
         playlogDetailSample: await readPlaylogDetailSample(),
-        history: { since: hist.since, snaps: hist.snaps.length, obs: hist.obs.length, plays: hist.obs.filter((o) => o.src === 'p').length, updates: updates.length, syncNote },
+        history: { since: hist.since, snaps: reals.length, versionShifts: allCuts.map((s) => s.t + ' ' + s.r0 + '→' + s.r), obs: hist.obs.length, plays: hist.obs.filter((o) => o.src === 'p').length, updates: updates.length, syncNote },
       }, null, 1);
       let ta = info.querySelector('textarea');
       if (!ta) {
@@ -1187,7 +1207,7 @@
   const rangeOf = (sel, hist) => {
     if (!sel || sel.kind === 'all') return null;
     if (sel.kind === 'since') {
-      const runs = [...new Set([...(hist.scans || []).map((x) => x.split('|')[0]), ...hist.snaps.map((x) => x.t)])].sort();
+      const runs = [...new Set([...(hist.scans || []).map((x) => x.split('|')[0]), ...hist.snaps.filter((x) => !x.vu).map((x) => x.t)])].sort();
       if (runs.length < 2) return null;
       return { from: addMinute(runs[runs.length - 2]), to: runs[runs.length - 1], label: '上次以来' };
     }
@@ -1202,6 +1222,35 @@
 
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const signed = (x, digits) => (x >= 0 ? '+' : '−') + Math.abs(x).toFixed(digits == null ? 2 : digits);
+
+  // ---- 大版本更新时 Rating 的变化按版本分段（转换快照 vu 见上面的 versionLib） ----
+  // 转换快照是推算出来的，不是运行书签时读到的：只拿来当 Rating 分段的点、B50 变化的起点，计数和「上一次」都不算它
+  const toCents = (r) => Math.round(r * 100);
+  const mdOf = (t) => +t.slice(5, 7) + '/' + +t.slice(8, 10); // 'YYYY/MM/DD …' → 'M/D'
+  // a 之后、b 以前（含 b）的转换快照。incl：a 本身也算（时间段的开始时间不含在「开始时」里，那一刻的更新算在这段里）
+  const cutsBetween = (snaps, a, b, incl) => snaps.filter((s) => s.vu && (incl ? s.t >= a : s.t > a) && s.t <= b);
+  // 开始时 → 结束时的账号 Rating 变化（0.01 单位）。中间有大版本更新（cuts，按时间排好）时分段，不写成一次大幅下降：
+  //   第一段 = 更新前的 Rating（r0）− 开始时，中间各段 = 下一次的 r0 − 这一次的 r，最后一段 = 结束时 − 最后一次的 r。
+  //   最后一次更新是历史里最新的那次 → 写「上个版本 / 目前版本」，否则写「M/D 更新前 / 更新后」。
+  //   开始 / 结束为 null 时那一段的 d 是 null（算不出，不写）。没有更新时只有一段，label 是空的
+  const ratingParts = (start, end, cuts, allCuts) => {
+    if (!cuts.length) return [{ label: '', d: start != null && end != null ? end - start : null }];
+    let from = start;
+    const parts = cuts.map((c) => {
+      const p = { label: mdOf(c.t) + ' 更新前', d: from == null ? null : toCents(c.r0) - from };
+      from = toCents(c.r);
+      return p;
+    });
+    const lastCut = cuts[cuts.length - 1];
+    parts.push({ label: mdOf(lastCut.t) + ' 更新后', d: end == null ? null : end - from });
+    if (lastCut === allCuts[allCuts.length - 1]) {
+      parts[parts.length - 1].label = '目前版本';
+      parts[parts.length - 2].label = '上个版本';
+    }
+    return parts;
+  };
+  // 「上个版本 +0.26 · 目前版本 +2.88」；没有更新时就是「+2.88」
+  const partsText = (parts) => parts.filter((p) => p.d != null).map((p) => (p.label ? p.label + ' ' : '') + signed(p.d / 100)).join(' · ');
 
   // ---------- 绘制 ----------
   // 图片的底色、标题、统计数字和曲目卡片和 SBGA DASHBOARD 共用一份：DASH_SRC 的 draw-chunithm.js（改样式只改那边）。
@@ -1275,6 +1324,7 @@
   const HW = 1200;
 
   // 折线图。series: [{label, color, pts:[[ms, val]], step, dots}]；refs: [{v, label}]
+  //   vlines: [{t, label}] 竖的虚线（大版本更新的时刻），t 和 pts 的横坐标一样（时间 / 等间隔时是序号）
   function lineChart(g, x, y, w, h, series, opt) {
     const pts = series.flatMap((s) => s.pts);
     let t0 = Math.min(...pts.map((p) => p[0])), t1 = Math.max(...pts.map((p) => p[0]));
@@ -1302,6 +1352,18 @@
       g.strokeStyle = 'rgba(255,214,90,0.35)'; g.setLineDash([6, 6]);
       g.beginPath(); g.moveTo(L, Y(r.v)); g.lineTo(R, Y(r.v)); g.stroke(); g.setLineDash([]);
       g.fillStyle = '#ffd65a'; g.textAlign = 'left'; g.fillText(r.label, L + 6, Y(r.v) - 5); g.textAlign = 'right';
+    });
+    (opt.vlines || []).forEach((m) => {
+      if (m.t < t0 || m.t > t1) return;
+      const vx = X(m.t);
+      g.strokeStyle = 'rgba(255,138,138,0.6)'; g.lineWidth = 2; g.setLineDash([8, 6]);
+      g.beginPath(); g.moveTo(vx, T); g.lineTo(vx, B); g.stroke(); g.setLineDash([]);
+      // 文字写在线的右边，靠近右端时写在左边
+      g.fillStyle = '#ff8a8a'; g.font = 'bold 14px ' + FONT;
+      const right = vx + 8 + g.measureText(m.label).width > R;
+      g.textAlign = right ? 'right' : 'left';
+      g.fillText(m.label, right ? vx - 8 : vx + 8, T + 16);
+      g.font = '14px ' + FONT; g.textAlign = 'right';
     });
     // 时间刻度
     g.textAlign = 'center'; g.fillStyle = '#ffffff88';
@@ -1458,8 +1520,11 @@
 
     groups.forEach((list, i) => {
       const prev = snaps[i], next = snaps[i + 1] || null;
-      const nextBest = next ? new Set(next.best.map((e) => e[0])) : null;
-      const nextNew = next ? new Set(next.news.map((e) => e[0])) : null;
+      // 后一个是大版本更新的转换快照时：它的 B50 是转换后的样子，不能用来判断旧版本里进没进枠；
+      // 这一段的终点是更新前的 Rating（r0），不是转换后的
+      const real = next && !next.vu ? next : null;
+      const nextBest = real ? new Set(real.best.map((e) => e[0])) : null;
+      const nextNew = real ? new Set(real.news.map((e) => e[0])) : null;
       const st = fromSnap(prev);
       const s0 = sum(st);
       const steps = []; // [{u, res, d}]  d = 50 首合计的变化（0.01 单位）
@@ -1475,7 +1540,7 @@
         const before = sum(st);
         const res = { frame: frame === 'best' ? 'BEST 30' : 'NEW 20' };
         // 后一个快照里有真实的 B50：在里面 → 一定算进去；不在里面（也不在原来的 B50 里）→ 没进，账号 Rating 不变
-        const inNext = next ? (nextBest.has(u.k) || nextNew.has(u.k)) : null;
+        const inNext = real ? (nextBest.has(u.k) || nextNew.has(u.k)) : null;
         if (inNext === false && !st[frame].has(u.k)) Object.assign(res, { entered: false, inFrame: false });
         else Object.assign(res, put(st[frame], u.k, cents(u.k, u.n, u.after.s), frame === 'best' ? 30 : 20, inNext === true && lastPush.get(u.k) === u));
         steps.push({ u, res, d: sum(st) - before });
@@ -1484,7 +1549,8 @@
       // 结束时和后一个快照的游戏 Rating 还差多少（没记录到的游玩、定数表在这段时间里变了等），写在最后一条推分上
       const total = steps.reduce((a, x) => a + x.d, 0);
       const t0 = prev.r ? s0 - offsetOf(i) : s0;
-      const gap = next && next.r && prev.r ? Math.round(next.r * 100) - Math.floor((t0 + total) / 50) : 0;
+      const endR = next ? (next.vu ? next.r0 : next.r) : 0;
+      const gap = endR && prev.r ? Math.round(endR * 100) - Math.floor((t0 + total) / 50) : 0;
       let cur = t0;
       steps.forEach((x, k) => {
         const delta = Math.floor((cur + x.d) / 50) - Math.floor(cur / 50);
@@ -1541,10 +1607,14 @@
     const impact = accountImpact(hist, updates, db); // 账号 Rating 的影响要用全部记录算，显示时再按时间段筛
     const inRange = (t) => !range || (t >= range.from && t <= range.to);
     const allSnaps = hist.snaps;
-    const upto = allSnaps.filter((s) => !range || s.t <= range.to);
+    // 大版本更新的转换快照（vu）：「上一次快照」「最后一个快照」只看真正读到的（reals），转换快照只当 Rating 分段的点和 B50 变化的起点
+    const reals = allSnaps.filter((s) => !s.vu);
+    const allCuts = allSnaps.filter((s) => s.vu);
+    const upto = reals.filter((s) => !range || s.t <= range.to);
     const last = upto[upto.length - 1];
-    // 对比的起点：全部 = 上一次快照；时间段 = 开始前最后一个快照（没有就用这段时间里的第一个）
-    const prev = !range ? allSnaps[allSnaps.length - 2]
+    // 对比的起点：全部 = 上一次快照；时间段 = 开始前最后一个快照（没有就用这段时间里的第一个）。
+    // 时间段的这个快照只用来把走势线接到开始前，可以是转换快照（更新之后才开始的时间段，线从转换后的 Rating 画起）
+    const prev = !range ? reals[reals.length - 2]
       : [...allSnaps].reverse().find((s) => s.t < range.from) || allSnaps.find((s) => inRange(s.t));
     const snaps = !range ? allSnaps : allSnaps.filter((s) => inRange(s.t) || s === prev);
     const hasPrev = prev && last && prev !== last;
@@ -1552,19 +1622,26 @@
     const rowCents = (e) => centsOf(e[2], constOf(e[0], e[1], diffOfKey(e[0]), db).c);
 
     // 某个时刻的账号 Rating（0.01 单位）：那之前最后一次推分后的值（按推分的时间算），没有就用那之前最后一个快照。
-    // strict = 不含这个时刻（「开始前」）
+    // strict = 不含这个时刻（「开始前」）。转换快照也算（更新之后还没有推分时就是转换后的 Rating）；
+    // 和推分同一时刻时推分算在更新之前（accountImpact 的分组也是这样），所以取转换快照
     const ratingAt = (t, strict) => {
       const ok = (x) => (strict ? x < t : x <= t);
       let best = null;
-      allSnaps.forEach((sn) => { if (sn.r && ok(sn.t) && (!best || sn.t >= best.t)) best = { t: sn.t, r: Math.round(sn.r * 100) }; });
+      allSnaps.forEach((sn) => { if (sn.r && ok(sn.t) && (!best || sn.t >= best.t)) best = { t: sn.t, r: Math.round(sn.r * 100), vu: !!sn.vu }; });
       updates.forEach((u) => {
         const im = impact.get(u);
-        if (im && im.ratingAfter != null && ok(u.t) && (!best || u.t >= best.t)) best = { t: u.t, r: im.ratingAfter };
+        if (im && im.ratingAfter != null && ok(u.t) && (!best || u.t > best.t || (u.t === best.t && !best.vu))) best = { t: u.t, r: im.ratingAfter };
       });
       return best ? best.r : null;
     };
     const startR = range ? ratingAt(range.from, true) : null;
     const endR = range ? ratingAt(range.to, false) : null;
+    // 这段时间里的大版本更新（开始时 → 结束时的 Rating 变化在这里分段）。全部 = 历史里所有的
+    const rangeCuts = range ? cutsBetween(allSnaps, range.from, range.to, true) : allCuts;
+    // B50 变化的起点：起点在更新之前、终点在更新之后时，改用（最后一次）更新的转换快照，和更新后的 B50 比
+    const b50Cut = range ? rangeCuts[rangeCuts.length - 1] || null
+      : hasPrev ? cutsBetween(allSnaps, prev.t, last.t).pop() || null : null;
+    const base = b50Cut || prev;
     // 时间段在同一天之内（今天 / 自选的同一天 / 上次以来在同一天）：走势图按每次 Rating 上涨等间隔画
     const sameDay = range && range.from.slice(0, 10) === range.to.slice(0, 10);
     const nameOf = new Map();
@@ -1578,7 +1655,8 @@
       // k → {start, end, before, after（单曲 Rating）, s0 / s1（最初 / 最后的分数）, l0 / l1（最初 / 最后的标记）, n（推分次数）}
       const mem = new Map();
       const entry = (k, start) => { if (!mem.has(k)) mem.set(k, { start, end: start, before: null, after: null, s0: null, s1: null, l0: null, l1: null, n: 0 }); return mem.get(k); };
-      updates.filter((u) => inRange(u.t)).forEach((u) => {
+      // 这段时间里有大版本更新时只看更新之后的推分（起点是转换后的 B50；更新前的推分是按旧版本的 B50 算的，放在一起比不了）
+      updates.filter((u) => inRange(u.t) && (!b50Cut || u.t > b50Cut.t)).forEach((u) => {
         const im = impact.get(u);
         if (!im || !im.frame) return;
         if (im.inFrame) {
@@ -1615,7 +1693,7 @@
       }));
     } else if (hasPrev) {
       const toMap = (s) => new Map([...s.best, ...s.news].map((e) => [e[0], e]));
-      const a = toMap(prev), b = toMap(last);
+      const a = toMap(base), b = toMap(last);
       const ups = [];
       b.forEach((e, k) => {
         const o = a.get(k);
@@ -1645,10 +1723,24 @@
     const RECENT_MAX = range ? 30 : 20;
     const recent = inR.slice(-RECENT_MAX).reverse();
     const recentMore = inR.length - recent.length;
-    const ROW = 34, SUBROW = 20, PB_ROW = 58;
+    // 推分列表（新的在上）在大版本更新的时刻插一行分隔：{u} = 推分，{cut} = 分隔行。
+    // 和更新同一时刻的推分算在更新之前（同 accountImpact）。列表被截断时，比列出的最早一条还早的更新不插（位置不对）
+    const items = [];
+    if (recent.length) {
+      const cutsNew = rangeCuts.slice().reverse();
+      let ci = 0;
+      recent.forEach((u) => {
+        while (ci < cutsNew.length && cutsNew[ci].t >= u.t) items.push({ cut: cutsNew[ci++] });
+        items.push({ u });
+      });
+      if (!recentMore) while (ci < cutsNew.length) items.push({ cut: cutsNew[ci++] });
+    }
+    // 分隔行上写更新前后各段的 Rating 变化：时间段 = 开始时 → 结束时按版本分段；全部 = 只有更新之后的几段算得出（最早那段没有起点）
+    const listParts = ratingParts(range ? startR : null, range ? endR : last ? toCents(last.r) : null, rangeCuts, allCuts);
+    const ROW = 34, SUBROW = 20, PB_ROW = 58, CUT_ROW = 46;
     const colRows = (side) => rows.filter((r) => r.side === side).reduce((a, r) => a + ROW + (r.sub ? SUBROW : 0), 0);
     const changeH = Math.max(colRows('L') + (upMore ? ROW : 0), colRows('R'), ROW);
-    const H = 170 + 440 + 20 + 86 + changeH + 30 + 64 + Math.max(recent.length, 1) * PB_ROW + (recentMore ? 34 : 0) + 60;
+    const H = 170 + 440 + 20 + 86 + changeH + 30 + 64 + Math.max(recent.length, 1) * PB_ROW + (items.length - recent.length) * CUT_ROW + (recentMore ? 34 : 0) + 60;
     const { cv, g } = newCanvas(H, HW);
 
     // 头部。Rating 按天连线：每天取当天最后一次查询的值，点放在当天中午
@@ -1656,27 +1748,50 @@
     g.fillText('CHUNITHM  RATING  HISTORY', PAD, PAD + 22);
     g.fillStyle = '#fff'; g.font = 'bold 44px ' + FONT;
     g.fillText(fit(g, player.name || hist.name, 560), PAD, PAD + 78);
+    const noonOf = (s) => { const d = new Date(timeMs(s.t)); return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 12).getTime(); };
+    // 只看真正读到的快照（天数、「只有 1 天的记录」、头部的统计用）
     const daily = (f) => {
       const days = new Map();
-      snaps.filter((s) => f(s)).forEach((s) => {
-        const d = new Date(timeMs(s.t));
-        days.set(new Date(d.getFullYear(), d.getMonth(), d.getDate(), 12).getTime(), f(s));
-      });
+      snaps.filter((s) => !s.vu && f(s)).forEach((s) => days.set(noonOf(s), f(s)));
       return [...days.entries()].sort((x, y) => x[0] - y[0]);
     };
     const line = daily((s) => s.r);
     const rx = HW - PAD;
+    // 同 stat 的位置。跨过大版本更新时数值分两行，各写一个版本的变化（更新两次以上时，更早的几段合在一起）
+    const statParts = (label, parts, x, color) => {
+      if (parts.length < 2) { stat(g, label, signed(parts[0].d / 100), x, color); return; }
+      const two = parts.length > 2 ? [{ label: '更早的版本', d: parts.slice(0, -1).reduce((a, p) => a + p.d, 0) }, parts[parts.length - 1]] : parts;
+      g.textAlign = 'right';
+      g.fillStyle = '#ffffff99'; g.font = '600 16px ' + FONT;
+      g.fillText(label, x, PAD + 30);
+      two.forEach((p, i) => {
+        const yy = PAD + 60 + i * 28, v = signed(p.d / 100);
+        g.fillStyle = color; g.font = 'bold 24px ' + FONT;
+        g.fillText(v, x, yy);
+        const w = g.measureText(v).width;
+        g.fillStyle = '#ffffff99'; g.font = '13px ' + FONT;
+        g.fillText(p.label, x - w - 6, yy);
+      });
+      g.textAlign = 'left';
+    };
     if (range && endR != null) {
       stat(g, 'RATING', (endR / 100).toFixed(2), rx, '#ffd65a', true);
-      stat(g, range.label, startR != null ? signed((endR - startR) / 100) : '-', rx - 230, '#7ee0ff');
-      stat(g, '累计', allSnaps[0] ? signed(endR / 100 - allSnaps[0].r) : '-', rx - 400, '#c9a2ff');
+      if (startR != null) statParts(range.label, ratingParts(startR, endR, rangeCuts, allCuts), rx - 230, '#7ee0ff');
+      else stat(g, range.label, '-', rx - 230, '#7ee0ff');
+      const first = reals[0];
+      if (first) statParts('累计', ratingParts(toCents(first.r), endR, cutsBetween(allSnaps, first.t, range.to), allCuts), rx - 400, '#c9a2ff');
+      else stat(g, '累计', '-', rx - 400, '#c9a2ff');
     } else if (line.length && last) {
       const now = last.r;
       {
-        const base30 = [...line].reverse().find((pt) => pt[0] <= Date.now() - 30 * 864e5) || line[0];
+        // 30 天前那天（没有就是第一天）最后一次查询的快照
+        const sameDayLast = (s) => [...reals].reverse().find((x) => x.t.slice(0, 10) === s.t.slice(0, 10));
+        const base30 = [...reals].reverse().find((s) => noonOf(s) <= Date.now() - 30 * 864e5) || sameDayLast(reals[0]);
+        const first = sameDayLast(reals[0]);
+        const since = (s) => ratingParts(toCents(s.r), toCents(now), cutsBetween(allSnaps, s.t, last.t), allCuts);
         stat(g, 'RATING', now.toFixed(2), rx, '#ffd65a', true);
-        stat(g, '30 天', signed(now - base30[1]), rx - 230, '#7ee0ff');
-        stat(g, '累计', signed(now - line[0][1]), rx - 400, '#c9a2ff');
+        statParts('30 天', since(base30), rx - 230, '#7ee0ff');
+        statParts('累计', since(first), rx - 400, '#c9a2ff');
       }
     }
     g.fillStyle = '#ffffff80'; g.font = '14px ' + FONT; g.textAlign = 'right';
@@ -1687,58 +1802,103 @@
     g.textAlign = 'left';
     g.fillStyle = '#ffffff33'; g.fillRect(PAD, 148, HW - PAD * 2, 2);
 
+    // 分段的折线 → lineChart 的 series：每个版本一条线（图例只写在第一段），点另外画，推算出来的点（第三项为 1）不画点
+    const splitSeries = (segs, s) => [
+      ...segs.filter((pts) => pts.length).map((pts, i) => ({ ...s, label: i ? '' : s.label, pts, dots: false })),
+      { color: s.color, pts: segs.flat().filter((p) => !p[2]), line: false, dot: s.dot },
+    ];
+    const cutLabel = (c) => mdOf(c.t) + ' 大版本更新';
     let y = 170;
     if (sameDay) {
-      const pts = [], labels = [];
-      let curR = startR;
-      if (curR != null) { pts.push([0, curR / 100]); labels.push(range.from.slice(11) === '00:00' ? '0:00' : range.from.slice(11)); }
-      updates.filter((u) => inRange(u.t)).forEach((u) => {
+      // 每次上涨一个点（等间隔）。有大版本更新时在那里断开：旧版本的线画到更新（r0），新版本从转换后的 Rating（r）重新开始
+      const segs = [[]], labels = [], vlines = [];
+      let curR = startR, rises = 0;
+      const add = (r, lb, synth) => { segs[segs.length - 1].push(synth ? [labels.length, r / 100, 1] : [labels.length, r / 100]); labels.push(lb); };
+      const hm = (t) => (t.slice(11) === '00:00' ? '0:00' : t.slice(11));
+      if (curR != null) add(curR, hm(range.from));
+      // 推分和更新按时间排；同一时刻时推分在前（算在更新之前，同 accountImpact）
+      const evs = [...updates.filter((u) => inRange(u.t)).map((u) => ({ t: u.t, u })), ...rangeCuts.map((c) => ({ t: c.t, c }))]
+        .sort((p, q) => (p.t < q.t ? -1 : p.t > q.t ? 1 : (p.c ? 1 : 0) - (q.c ? 1 : 0)));
+      evs.forEach(({ u, c }) => {
+        if (c) {
+          const x = labels.length;
+          if (segs[segs.length - 1].length) segs[segs.length - 1].push([x, c.r0, 1]);
+          segs.push([[x, c.r, 1]]);
+          labels.push(hm(c.t));
+          vlines.push({ t: x, label: cutLabel(c) });
+          curR = toCents(c.r);
+          return;
+        }
         const im = impact.get(u);
         if (!im || im.ratingAfter == null) return;
-        if (curR == null) { curR = im.ratingBefore; pts.push([0, curR / 100]); labels.push('开始'); }
-        if (im.ratingAfter > curR) { curR = im.ratingAfter; pts.push([pts.length, curR / 100]); labels.push(u.t.slice(11)); }
+        if (curR == null) { curR = im.ratingBefore; add(curR, '开始'); }
+        if (im.ratingAfter > curR) { curR = im.ratingAfter; add(curR, u.t.slice(11)); rises++; }
       });
-      if (pts.length) {
-        lineChart(g, PAD, y, HW - PAD * 2, 440, [
-          { label: 'RATING（每次上涨）', color: '#ffd65a', pts, width: 4, dot: 6 },
-        ], { minSpan: 0.05, fmt: (v) => v.toFixed(2), xLabels: labels });
+      if (labels.length) {
+        lineChart(g, PAD, y, HW - PAD * 2, 440, splitSeries(segs, { label: 'RATING（每次上涨）', color: '#ffd65a', width: 4, dot: 6 }),
+          { minSpan: 0.05, fmt: (v) => v.toFixed(2), xLabels: labels, vlines });
       }
-      if (pts.length <= 1) {
+      if (!rises) {
         g.fillStyle = '#ffffffaa'; g.font = '16px ' + FONT; g.textAlign = 'center';
-        g.fillText(pts.length ? '这段时间里账号 Rating 没有上涨' : '这段时间里没有记录', HW / 2, y + 60); g.textAlign = 'left';
+        g.fillText(labels.length ? '这段时间里账号 Rating 没有上涨' : '这段时间里没有记录', HW / 2, y + 60); g.textAlign = 'left';
       }
     } else if (line.length) {
+      // 按大版本更新分段（cuts = 图里的转换快照）：每段里每天取当天最后一次查询的值，点放在当天中午（限定在这一段的时间里）。
+      // 旧版本的线画到更新时刻（Rating 是 r0，平均值沿用这一段最后的值），新版本从转换快照的值重新开始，不画中间的大幅下降。
+      // 转换后 NEW 枠是空的（n20 = 0），NEW 20 平均的新一段从更新后第一次读到的值开始
+      const cuts = snaps.filter((s) => s.vu);
+      const dailySegs = (f, atCut) => {
+        const segs = [];
+        for (let i = 0; i <= cuts.length; i++) {
+          const lo = cuts[i - 1], hi = cuts[i];
+          const loMs = lo ? timeMs(lo.t) : -Infinity, hiMs = hi ? timeMs(hi.t) : Infinity;
+          const days = new Map();
+          snaps.filter((s) => !s.vu && (!lo || s.t >= lo.t) && (!hi || s.t < hi.t) && f(s)).forEach((s) => days.set(noonOf(s), f(s)));
+          const pts = [...days.entries()].sort((p, q) => p[0] - q[0]).map(([t, v]) => [Math.min(Math.max(t, loMs), hiMs), v]);
+          if (lo && f(lo)) pts.unshift([loMs, f(lo), 1]);
+          if (hi && pts.length) pts.push([hiMs, atCut ? atCut(hi) : pts[pts.length - 1][1], 1]);
+          segs.push(pts);
+        }
+        return segs;
+      };
       lineChart(g, PAD, y, HW - PAD * 2, 440, [
-        { label: 'RATING（每天）', color: '#ffd65a', pts: line, width: 4 },
-        { label: 'BEST 30 平均', color: '#c9a2ff', pts: daily((s) => s.b30), width: 2, dot: 3 },
-        { label: 'NEW 20 平均', color: '#7ee0ff', pts: daily((s) => s.n20), width: 2, dot: 3 },
-      ], { minSpan: 0.2, fmt: (v) => v.toFixed(2) });
-      if (line.length === 1) {
+        ...splitSeries(dailySegs((s) => s.r, (c) => c.r0), { label: 'RATING（每天）', color: '#ffd65a', width: 4 }),
+        ...splitSeries(dailySegs((s) => s.b30), { label: 'BEST 30 平均', color: '#c9a2ff', width: 2, dot: 3 }),
+        ...splitSeries(dailySegs((s) => s.n20), { label: 'NEW 20 平均', color: '#7ee0ff', width: 2, dot: 3 }),
+      ], { minSpan: 0.2, fmt: (v) => v.toFixed(2), vlines: cuts.map((c) => ({ t: timeMs(c.t), label: cutLabel(c) })) });
+      // 图里有大版本更新时，只有 1 天的记录也能和转换快照连成线
+      if (line.length === 1 && !cuts.length) {
         g.fillStyle = '#ffffffaa'; g.font = '16px ' + FONT; g.textAlign = 'center';
         g.fillText('目前只有 1 天的记录，以后每天运行一次就能连成线', HW / 2, y + 60); g.textAlign = 'left';
       }
     }
     y += 460;
 
-    // B50 变化：标题行右边写两次快照之间账号 Rating 的实际变化，以及 BEST 30 / NEW 20 各自对账号 Rating 的贡献变化
-    sectionTitle(g, 'B50 变化' + (range ? '（' + range.label + '）' : hasPrev ? '（对比 ' + prev.t + '）' : ''), y, '#c9a2ff');
-    if (range && startR != null && endR != null) {
-      const dr = endR - startR;
+    // B50 变化：标题行右边写两次快照之间账号 Rating 的实际变化，以及 BEST 30 / NEW 20 各自对账号 Rating 的贡献变化。
+    // 中间有大版本更新时：B50 和转换快照（更新后的 B50）比，标题写明；Rating 的变化按版本分段（「上个版本 +x · 目前版本 +y」）
+    const cutNote = b50Cut ? '对比 ' + mdOf(b50Cut.t) + ' 大版本更新后' : '';
+    sectionTitle(g, 'B50 变化' + (range ? '（' + range.label + (cutNote ? '，' + cutNote : '') + '）' : hasPrev ? '（' + (cutNote || '对比 ' + prev.t) + '）' : ''), y, '#c9a2ff');
+    // 账号 Rating a → b　+x；分段时只写各段的变化（不写会让人以为大幅下降的起止值）
+    const ratingLine = (from, to, cuts) => {
+      const parts = ratingParts(from, to, cuts, allCuts);
       g.textAlign = 'right'; g.font = 'bold 18px ' + FONT;
-      g.fillStyle = dr > 0 ? GOOD : dr < 0 ? '#ff8a8a' : '#ffffff88';
-      g.fillText('账号 Rating ' + (startR / 100).toFixed(2) + ' → ' + (endR / 100).toFixed(2) + '　' + (dr > 0 ? '+' : dr < 0 ? '−' : '±') + (Math.abs(dr) / 100).toFixed(2), rx, y + 32);
+      g.fillStyle = parts.some((p) => p.d < 0) ? '#ff8a8a' : parts.some((p) => p.d > 0) ? GOOD : '#ffffff88';
+      if (parts.length > 1) { g.fillText('账号 Rating ' + partsText(parts), rx, y + 32); return; }
+      const dr = to - from;
+      g.fillText('账号 Rating ' + (from / 100).toFixed(2) + ' → ' + (to / 100).toFixed(2) + '　' + (dr > 0 ? '+' : dr < 0 ? '−' : '±') + (Math.abs(dr) / 100).toFixed(2), rx, y + 32);
+    };
+    if (range && startR != null && endR != null) {
+      ratingLine(startR, endR, rangeCuts);
       g.font = '14px ' + FONT; g.fillStyle = '#ffffff88';
       g.fillText('按推分的游玩时间统计（成绩扫描发现的推分按读取的时间）', rx, y + 56);
       g.textAlign = 'left';
     } else if (!range && hasPrev) {
-      const dr = Math.round((last.r - prev.r) * 100);
-      g.textAlign = 'right'; g.font = 'bold 18px ' + FONT;
-      g.fillStyle = dr > 0 ? GOOD : dr < 0 ? '#ff8a8a' : '#ffffff88';
-      g.fillText('账号 Rating ' + prev.r.toFixed(2) + ' → ' + last.r.toFixed(2) + '　' + (dr > 0 ? '+' : dr < 0 ? '−' : '±') + (Math.abs(dr) / 100).toFixed(2), rx, y + 32);
+      ratingLine(toCents(prev.r), toCents(last.r), cutsBetween(allSnaps, prev.t, last.t));
       const part = (s, f) => s[f].reduce((a, e) => a + rowCents(e), 0) / 50 / 100;
       const fmt = (d) => (d > 0.00005 ? '+' : d < -0.00005 ? '−' : '±') + Math.abs(d).toFixed(4);
       g.font = '14px ' + FONT; g.fillStyle = '#ffffff88';
-      g.fillText('BEST 30 ' + fmt(part(last, 'best') - part(prev, 'best')) + '　·　NEW 20 ' + fmt(part(last, 'news') - part(prev, 'news')) + '（对账号 Rating 的贡献）', rx, y + 56);
+      g.fillText('BEST 30 ' + fmt(part(last, 'best') - part(base, 'best')) + '　·　NEW 20 ' + fmt(part(last, 'news') - part(base, 'news')) +
+        '（对账号 Rating 的贡献' + (b50Cut ? '，和更新后比' : '') + '）', rx, y + 56);
       g.textAlign = 'left';
     }
     y += 86;
@@ -1759,7 +1919,7 @@
     if (!range && !hasPrev) {
       g.fillStyle = '#ffffff88'; g.fillText('还没有上一次的快照可以对比', PAD, y);
     } else if (!rows.length) {
-      g.fillStyle = '#ffffff88'; g.fillText(range ? '这段时间里 B50 没有变化' : '和上次相比没有变化', PAD, y);
+      g.fillStyle = '#ffffff88'; g.fillText(range ? '这段时间里 B50 没有变化' : b50Cut ? '和大版本更新后相比没有变化' : '和上次相比没有变化', PAD, y);
     } else {
       let yy = y;
       rows.filter((r) => r.side === 'L').forEach((r) => { yy += rowText(PAD, yy, r); });
@@ -1783,7 +1943,20 @@
       g.fillText(onlyRated ? (range ? '这段时间里没有让账号 Rating 变化的推分' : '还没有让账号 Rating 变化的推分')
         : range ? '这段时间里没有推分' : '暂无记录。分数、FC/AJ 标记有提升时会记在这里', PAD, y);
     }
-    recent.forEach((u) => {
+    items.forEach(({ u, cut }) => {
+      if (cut) {
+        // 分隔行：「12/10 大版本更新」，右边写这次更新后（上面）/ 更新前（下面）那一段的 Rating 变化（算得出的）
+        const i = rangeCuts.indexOf(cut);
+        const side = (p, arrow) => (p && p.d != null ? arrow + ' ' + p.label + ' ' + signed(p.d / 100) : '');
+        g.fillStyle = 'rgba(255,138,138,0.12)'; round(g, PAD, y - 24, HW - PAD * 2, 36, 8); g.fill();
+        g.fillStyle = '#ff8a8a'; g.font = 'bold 16px ' + FONT;
+        g.fillText(cutLabel(cut), PAD + 12, y);
+        g.textAlign = 'right'; g.fillStyle = '#ffffffcc'; g.font = '14px ' + FONT;
+        g.fillText([side(listParts[i + 1], '↑'), side(listParts[i], '↓')].filter(Boolean).join('　'), rx - 12, y);
+        g.textAlign = 'left';
+        y += CUT_ROW;
+        return;
+      }
       g.fillStyle = '#ffffff88'; g.font = '14px ' + FONT;
       g.fillText(u.t + (u.src === 'b' ? '*' : ''), PAD, y);
       const bw = diffBadge(g, u.d, PAD + 150, y);
